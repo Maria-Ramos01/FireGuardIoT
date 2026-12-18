@@ -12,6 +12,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.Inacap.fireguardiot.data.FireGuardDbHelper
+import com.Inacap.fireguardiot.utils.Validaciones
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -26,6 +27,16 @@ fun RegisterScreen(onRegisterSuccess: () -> Unit, onBack: () -> Unit) {
     var respuesta by remember { mutableStateOf("") }
     var mensaje by remember { mutableStateOf("") }
     var esExito by remember { mutableStateOf(false) }
+
+    // Los errores se muestran solo cuando el campo ya tiene texto, para no marcar en rojo un formulario vacío
+    val errorUsuario = if (usuario.isEmpty()) null else Validaciones.usuario(usuario)
+    val errorPassword = if (password.isEmpty()) null else Validaciones.password(password)
+    val errorConfirmar = Validaciones.confirmacion(password, confirmar)
+    val errorRespuesta = if (respuesta.isEmpty()) null else Validaciones.respuestaSecreta(respuesta)
+    val formularioValido = Validaciones.usuario(usuario) == null &&
+        Validaciones.password(password) == null &&
+        confirmar == password &&
+        Validaciones.respuestaSecreta(respuesta) == null
 
     Scaffold(
         topBar = {
@@ -50,24 +61,29 @@ fun RegisterScreen(onRegisterSuccess: () -> Unit, onBack: () -> Unit) {
 
             OutlinedTextField(
                 value = usuario,
-                onValueChange = { usuario = it; mensaje = "" },
+                onValueChange = { usuario = it.take(20); mensaje = "" },
                 label = { Text("Nombre de Usuario") },
+                isError = errorUsuario != null,
+                supportingText = { Text(errorUsuario ?: "3 a 20 caracteres: letras, números, . _ -") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
             OutlinedTextField(
                 value = password,
-                onValueChange = { password = it; mensaje = "" },
+                onValueChange = { password = it.take(64); mensaje = "" },
                 label = { Text("Contraseña") },
-                supportingText = { Text("Mínimo 8 caracteres, con letras y números") },
+                isError = errorPassword != null,
+                supportingText = { Text(errorPassword ?: "Mínimo 8 caracteres, con letras y números") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
             )
             OutlinedTextField(
                 value = confirmar,
-                onValueChange = { confirmar = it; mensaje = "" },
+                onValueChange = { confirmar = it.take(64); mensaje = "" },
                 label = { Text("Confirmar Contraseña") },
+                isError = errorConfirmar != null,
+                supportingText = { errorConfirmar?.let { Text(it) } },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
@@ -94,8 +110,10 @@ fun RegisterScreen(onRegisterSuccess: () -> Unit, onBack: () -> Unit) {
             }
             OutlinedTextField(
                 value = respuesta,
-                onValueChange = { respuesta = it; mensaje = "" },
+                onValueChange = { respuesta = it.take(60); mensaje = "" },
                 label = { Text("Respuesta secreta") },
+                isError = errorRespuesta != null,
+                supportingText = { errorRespuesta?.let { Text(it) } },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
@@ -110,20 +128,16 @@ fun RegisterScreen(onRegisterSuccess: () -> Unit, onBack: () -> Unit) {
 
             Button(
                 onClick = {
-                    esExito = false
-                    mensaje = when {
-                        usuario.isBlank() -> "Ingresa un nombre de usuario."
-                        !FireGuardDbHelper.passwordValida(password) -> "La contraseña debe tener al menos 8 caracteres, letras y números."
-                        password != confirmar -> "Las contraseñas no coinciden."
-                        respuesta.isBlank() -> "Ingresa la respuesta a la pregunta secreta."
-                        dbHelper.registrarUsuario(usuario, password, preguntaSeleccionada, respuesta) -> {
-                            esExito = true
-                            usuario = ""; password = ""; confirmar = ""; respuesta = ""
-                            "¡Operador registrado! Ya puedes iniciar sesión."
-                        }
-                        else -> "No se pudo registrar (usuario reservado o ya existente)."
+                    if (dbHelper.registrarUsuario(usuario.trim(), password, preguntaSeleccionada, respuesta)) {
+                        esExito = true
+                        usuario = ""; password = ""; confirmar = ""; respuesta = ""
+                        mensaje = "¡Operador registrado! Ya puedes iniciar sesión."
+                    } else {
+                        esExito = false
+                        mensaje = "No se pudo registrar: ese nombre de usuario ya existe o está reservado."
                     }
                 },
+                enabled = formularioValido,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Registrarse")

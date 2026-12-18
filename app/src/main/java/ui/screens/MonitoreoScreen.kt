@@ -4,7 +4,9 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -19,9 +21,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.Inacap.fireguardiot.data.FireGuardDbHelper
 import com.Inacap.fireguardiot.network.Esp32Client
+import com.Inacap.fireguardiot.network.EstadoConexion
 import com.Inacap.fireguardiot.network.WifiSyncManager
 import com.Inacap.fireguardiot.security.ConfigSegura
 import com.Inacap.fireguardiot.utils.NotificationHelper
+import com.Inacap.fireguardiot.utils.Validaciones
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -48,31 +55,58 @@ fun MonitoreoScreen(
     var notificacionesActivas by remember { mutableStateOf(true) }
     var resultadoPrueba by remember { mutableStateOf("") }
     var ipEsp32 by remember { mutableStateOf("192.168.1.50") }
-    var esp32Conectado by remember { mutableStateOf(false) }
-    var estadoEsp32 by remember { mutableStateOf("ESP32 sin conectar") }
+    var estadoConexion by remember { mutableStateOf<EstadoConexion>(EstadoConexion.Desconectado) }
+    var estadoEsp32 by remember { mutableStateOf("") }          // último evento recibido del ESP32
+    var mensajesRechazados by remember { mutableStateOf(0) }
     var pendientes by remember { mutableStateOf(dbHelper.obtenerPendientes().size) }
     var reintentando by remember { mutableStateOf(false) }
+    var segundosParaSync by remember { mutableStateOf(INTERVALO_SYNC_S) }
+    var ultimoIntentoSync by remember { mutableStateOf("") }
+
+    // El cliente está activo (conectado o intentando) salvo que esté detenido o con la clave rechazada
+    val esp32Activo = estadoConexion !is EstadoConexion.Desconectado && estadoConexion !is EstadoConexion.ClaveRechazada
+    val canalSeguro = estadoConexion is EstadoConexion.Conectado
+    val errorIpEsp32 = Validaciones.ip(ipEsp32)
+    val errorIpOtro = Validaciones.ip(ipOtroDispositivo)
+    fun hora(): String = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
 
     // Reenvía en orden los mensajes guardados mientras no había conexión con el 2do dispositivo
     suspend fun reintentarPendientes() {
         if (reintentando) return
         reintentando = true
+        val lista = dbHelper.obtenerPendientes()
+        var enviados = 0
+        // Si el operador corrigió la IP del 2do dispositivo, la cola se reenvía a la IP nueva
+        val ipActual = ipOtroDispositivo.trim().takeIf { Validaciones.ip(it) == null }
         try {
-            for (p in dbHelper.obtenerPendientes()) {
-                if (!syncManager.enviar(p.ipDestino, 8888, p.mensaje)) break // sigue sin red
+            for (p in lista) {
+                if (!syncManager.enviar(ipActual ?: p.ipDestino, 8888, p.mensaje)) break // sigue sin red
                 dbHelper.eliminarPendiente(p.id)
+                enviados++
             }
         } finally {
             pendientes = dbHelper.obtenerPendientes().size
             reintentando = false
+            segundosParaSync = INTERVALO_SYNC_S
+            ultimoIntentoSync = when {
+                lista.isEmpty() -> ultimoIntentoSync
+                enviados == lista.size -> "${hora()}: ${lista.size} mensaje(s) sincronizado(s)"
+                else -> "${hora()}: enviados $enviados de ${lista.size}; el 2do dispositivo no responde"
+            }
         }
     }
 
     // Envía al 2do dispositivo; si falla, lo deja en la cola local (almacenamiento temporal)
     fun sincronizar(mensaje: String) {
         scope.launch {
-            val destino = ipOtroDispositivo
-            if (syncManager.enviar(destino, 8888, mensaje)) {
+            val destino = ipOtroDispositivo.trim()
+            if (Validaciones.ip(destino) != null) {
+                // IP mal escrita: no se intenta enviar, pero la alerta no se pierde
+                dbHelper.guardarPendiente(destino, mensaje)
+                pendientes = dbHelper.obtenerPendientes().size
+                estadoRed = "IP del 2do dispositivo inválida: alerta guardada en cola hasta corregirla"
+            } else if (syncManager.enviar(destino, 8888, mensaje)) {
                 estadoRed = "Sincronizado (cifrado) con $destino"
                 reintentarPendientes()
             } else {
@@ -115,7 +149,7 @@ fun MonitoreoScreen(
                 if (fuegoDetectado) sincronizar("NORMAL")
                 fuegoDetectado = false
                 alarmaSilenciada = false
-                estadoEsp32 = "ESP32 conectado: área segura"
+                estadoEsp32 = "Área segura (sin llama)"
             }
             mensaje == "TEST_ALARM" -> {
                 resultadoPrueba = "El ESP32 confirmó la prueba: el buzzer sonó 0,5 s."
@@ -139,6 +173,18 @@ fun MonitoreoScreen(
         }
     }
 
+    fun conectarEsp32() {
+        mensajesRechazados = 0
+        esp32.conectar(
+            ip = ipEsp32.trim(),
+            claveCompartida = claveDispositivo,
+            puerto = 8888,
+            onEstado = { estadoConexion = it },
+            onMensaje = { procesarMensajeEsp32(it) },
+            onAviso = { mensajesRechazados += 1 }
+        )
+    }
+
     // Solicitar permiso de notificaciones en Android 13+
     val permisoNotificacionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -151,11 +197,17 @@ fun MonitoreoScreen(
         }
     }
 
-    // Reintento periódico de la cola (cada 30 s, solo si hay pendientes: ahorra batería)
+    // Reintento periódico de la cola cada 30 s, solo si hay pendientes (ahorra batería);
+    // la cuenta regresiva se muestra en la tarjeta de conectividad
     LaunchedEffect(Unit) {
         while (true) {
-            delay(30_000)
-            if (pendientes > 0) reintentarPendientes()
+            delay(1_000)
+            if (pendientes > 0 && !reintentando) {
+                segundosParaSync -= 1
+                if (segundosParaSync <= 0) reintentarPendientes()
+            } else if (pendientes == 0) {
+                segundosParaSync = INTERVALO_SYNC_S
+            }
         }
     }
 
@@ -226,12 +278,28 @@ fun MonitoreoScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(text = estadoRed, style = MaterialTheme.typography.bodySmall, color = Color(0xFF15293E))
-                    if (pendientes > 0) {
-                        Text(
-                            text = "Mensajes pendientes de sincronizar: $pendientes (se reenvían automáticamente)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFF8A4B00)
-                        )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    when {
+                        reintentando -> {
+                            Text("Sincronizando cola con el 2do dispositivo…", style = MaterialTheme.typography.bodySmall, color = Color(0xFF8A4B00))
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+                        }
+                        pendientes > 0 -> {
+                            Text(
+                                text = "Pendientes de sincronizar: $pendientes · próximo reintento en $segundosParaSync s",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF8A4B00)
+                            )
+                            TextButton(
+                                onClick = { scope.launch { reintentarPendientes() } },
+                                contentPadding = PaddingValues(0.dp)
+                            ) { Text("Sincronizar ahora") }
+                        }
+                        else -> Text("Cola de sincronización vacía", style = MaterialTheme.typography.bodySmall, color = Color(0xFF1B5E20))
+                    }
+                    if (ultimoIntentoSync.isNotEmpty()) {
+                        Text("Último intento: $ultimoIntentoSync", style = MaterialTheme.typography.bodySmall, color = Color(0xFF15293E))
                     }
                 }
             }
@@ -245,34 +313,48 @@ fun MonitoreoScreen(
                     Text(text = "Nodo ESP32", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     OutlinedTextField(
                         value = ipEsp32,
-                        onValueChange = { ipEsp32 = it },
+                        onValueChange = { nuevo -> ipEsp32 = nuevo.filter { it.isDigit() || it == '.' }.take(15) },
                         label = { Text("IP del ESP32 (ver monitor serial)") },
+                        isError = errorIpEsp32 != null,
+                        supportingText = { Text(errorIpEsp32 ?: "Puerto 8888 · red local") },
                         singleLine = true,
-                        enabled = !esp32Conectado,
+                        enabled = !esp32Activo,
                         modifier = Modifier.fillMaxWidth()
+                    )
+                    EstadoConexionVista(
+                        estado = estadoConexion,
+                        onReintentarAhora = { esp32.reintentarAhora() }
                     )
                     Button(
                         onClick = {
-                            if (esp32Conectado) {
+                            if (esp32Activo) {
                                 esp32.desconectar()
-                                esp32Conectado = false
-                                estadoEsp32 = "ESP32 desconectado"
+                                estadoConexion = EstadoConexion.Desconectado
                             } else {
-                                esp32Conectado = true
-                                esp32.conectar(
-                                    ip = ipEsp32,
-                                    claveCompartida = claveDispositivo,
-                                    puerto = 8888,
-                                    onEstado = { estadoEsp32 = it },
-                                    onMensaje = { procesarMensajeEsp32(it) }
-                                )
+                                conectarEsp32()
                             }
                         },
+                        enabled = esp32Activo || errorIpEsp32 == null,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(if (esp32Conectado) "Desconectar ESP32" else "Conectar ESP32")
+                        Text(
+                            when {
+                                esp32Activo -> "Desconectar ESP32"
+                                estadoConexion is EstadoConexion.ClaveRechazada -> "Volver a intentar"
+                                else -> "Conectar ESP32"
+                            }
+                        )
                     }
-                    Text(text = estadoEsp32, style = MaterialTheme.typography.bodySmall)
+                    if (estadoEsp32.isNotEmpty()) {
+                        Text(text = "Último evento: $estadoEsp32", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (mensajesRechazados > 0) {
+                        Text(
+                            text = "Mensajes rechazados (alterados, repetidos o de otra sesión): $mensajesRechazados",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
 
@@ -338,7 +420,7 @@ fun MonitoreoScreen(
                 onClick = {
                     alarmaSilenciada = !alarmaSilenciada
                     if (alarmaSilenciada) sincronizar("SILENCIAR")
-                    if (esp32Conectado) {
+                    if (canalSeguro) {
                         // SILENCIAR apaga el buzzer; RESET lo vuelve a habilitar
                         esp32.enviar(if (alarmaSilenciada) "SILENCIAR" else "RESET") { ok ->
                             if (!ok) estadoEsp32 = "No se pudo enviar el comando al ESP32 (sin canal seguro)"
@@ -373,7 +455,7 @@ fun MonitoreoScreen(
                         )
                     }
                     resultadoPrueba = "Prueba ejecutada y registrada en historial por $usuarioActual."
-                    if (esp32Conectado) {
+                    if (canalSeguro) {
                         esp32.enviar("PRUEBA") { ok ->
                             if (!ok) resultadoPrueba = "Prueba registrada, pero el ESP32 no respondió."
                         }
@@ -402,8 +484,10 @@ fun MonitoreoScreen(
             // Campo IP para sincronizar con el 2do dispositivo Android
             OutlinedTextField(
                 value = ipOtroDispositivo,
-                onValueChange = { ipOtroDispositivo = it },
+                onValueChange = { nuevo -> ipOtroDispositivo = nuevo.filter { it.isDigit() || it == '.' }.take(15) },
                 label = { Text("IP del 2do Dispositivo Android") },
+                isError = errorIpOtro != null,
+                supportingText = { Text(errorIpOtro ?: "Las alertas se sincronizan cifradas con este dispositivo") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -439,6 +523,40 @@ fun MonitoreoScreen(
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
             ) {
                 Text("Cerrar Sesión")
+            }
+        }
+    }
+}
+
+private const val INTERVALO_SYNC_S = 30
+
+/** Indicador del estado de la conexión con el ESP32: punto de color, texto detallado y acción. */
+@Composable
+private fun EstadoConexionVista(estado: EstadoConexion, onReintentarAhora: () -> Unit) {
+    val formato = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val (color, texto) = when (estado) {
+        is EstadoConexion.Desconectado -> Color(0xFF757575) to "Sin conectar"
+        is EstadoConexion.Conectando -> Color(0xFFF9A825) to
+            "Conectando a ${estado.ip}…" + if (estado.intento > 1) " (intento ${estado.intento})" else ""
+        is EstadoConexion.Conectado -> Color(0xFF2E7D32) to
+            "Conectado a ${estado.ip} · canal cifrado AES-256-GCM · desde ${formato.format(Date(estado.desdeMs))}"
+        is EstadoConexion.Reintentando -> Color(0xFFEF6C00) to
+            "${estado.motivo}. Intento ${estado.intento} en ${estado.segundosRestantes} s"
+        is EstadoConexion.ClaveRechazada -> Color(0xFFC62828) to
+            "La clave de cifrado no coincide con la del ESP32. Pide al administrador que la revise."
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(modifier = Modifier.size(10.dp).background(color, CircleShape))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(text = texto, style = MaterialTheme.typography.bodySmall, color = color, fontWeight = FontWeight.Medium)
+        }
+        if (estado is EstadoConexion.Conectando) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
+        if (estado is EstadoConexion.Reintentando) {
+            TextButton(onClick = onReintentarAhora, contentPadding = PaddingValues(0.dp)) {
+                Text("Reintentar ahora")
             }
         }
     }

@@ -5,15 +5,30 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+
+/** Estado de la conexión con el ESP32, para mostrarlo con detalle en pantalla. */
+sealed class EstadoConexion {
+    object Desconectado : EstadoConexion()
+    data class Conectando(val ip: String, val intento: Int) : EstadoConexion()
+    data class Conectado(val ip: String, val desdeMs: Long) : EstadoConexion()
+    data class Reintentando(val intento: Int, val segundosRestantes: Int, val motivo: String) : EstadoConexion()
+    /** La clave no coincide con la del ESP32: no se reintenta solo, porque fallaría siempre. */
+    object ClaveRechazada : EstadoConexion()
+}
+
+/** Resultado de probar una clave contra el ESP32 sin quedarse conectado. */
+enum class ResultadoPruebaClave { OK, CLAVE_INCORRECTA, SIN_CONEXION }
 
 /**
  * Cliente TCP persistente hacia el ESP32 (servidor en el puerto 8888), con canal cifrado.
@@ -24,13 +39,16 @@ import java.net.Socket
  * - Al conectarse, el ESP32 envía HELLO con un idSesion aleatorio nuevo.
  * - Cada lado numera sus mensajes; se rechaza cualquier mensaje con otra sesión o con una
  *   secuencia ya vista (protección contra repetición / replay).
+ * - Si la conexión se cae, reintenta con espera creciente (2, 4, 8, 16, 30 s) e informa
+ *   el número de intento y la cuenta regresiva; reintentarAhora() salta la espera.
  *
- * ESP32 -> app:  HELLO, FIRE_ALERT, SAFE, TEST_ALARM
+ * ESP32 -> app:  HELLO, FIRE_ALERT, SAFE, TEST_ALARM, LOG:<evento>:<segundos>
  * app -> ESP32:  SILENCIAR, PRUEBA, RESET
  */
 class Esp32Client {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var trabajo: Job? = null
+    private val senalReintento = Channel<Unit>(Channel.CONFLATED)
     @Volatile private var socket: Socket? = null
     @Volatile private var writer: PrintWriter? = null
     @Volatile private var canal: SecureChannel? = null
@@ -39,22 +57,34 @@ class Esp32Client {
     private var secuenciaEnvio = 0L
     private val lock = Any()
 
+    /**
+     * @param onEstado cambios de estado de la conexión (para la tarjeta "Nodo ESP32")
+     * @param onMensaje comandos válidos recibidos del ESP32
+     * @param onAviso avisos puntuales, por ejemplo un mensaje rechazado por repetido o alterado
+     */
     fun conectar(
         ip: String,
         claveCompartida: String,
         puerto: Int = 8888,
-        onEstado: (String) -> Unit,
-        onMensaje: (String) -> Unit
+        onEstado: (EstadoConexion) -> Unit,
+        onMensaje: (String) -> Unit,
+        onAviso: (String) -> Unit = {}
     ) {
         desconectar()
         canal = SecureChannel(claveCompartida)
+        while (senalReintento.tryReceive().isSuccess) { /* descarta señales viejas */ }
         trabajo = scope.launch {
             var espera = ESPERA_MIN_MS
+            var intento = 0
             while (isActive) {
+                intento++
+                var motivo = "No se pudo conectar"
                 try {
-                    withContext(Dispatchers.Main) { onEstado("Conectando a ESP32 ($ip:$puerto)...") }
+                    withContext(Dispatchers.Main) { onEstado(EstadoConexion.Conectando(ip, intento)) }
                     val s = Socket()
                     s.connect(InetSocketAddress(ip.trim(), puerto), 3000)
+                    s.keepAlive = true
+                    s.soTimeout = 5000 // el HELLO debe llegar en 5 s
                     synchronized(lock) {
                         socket = s
                         writer = PrintWriter(s.getOutputStream(), true)
@@ -64,42 +94,65 @@ class Esp32Client {
                     }
 
                     val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                    val primera = reader.readLine() ?: throw IllegalStateException("El ESP32 cerró la conexión")
+                    if (validarMensaje(primera) != "HELLO") {
+                        // No se pudo descifrar el saludo: la clave de la app no es la del ESP32
+                        cerrarSocket()
+                        withContext(Dispatchers.Main) { onEstado(EstadoConexion.ClaveRechazada) }
+                        return@launch
+                    }
+                    s.soTimeout = 0 // ya autenticado: el ESP32 solo envía cuando cambia el estado
+                    espera = ESPERA_MIN_MS
+                    intento = 0
+                    withContext(Dispatchers.Main) {
+                        onEstado(EstadoConexion.Conectado(ip, System.currentTimeMillis()))
+                    }
+
                     while (isActive) {
-                        val linea = reader.readLine() ?: break // null = el ESP32 cerró la conexión
+                        val linea = reader.readLine() ?: break
                         if (linea.isBlank()) continue
                         val comando = validarMensaje(linea)
                         if (comando == null) {
                             withContext(Dispatchers.Main) {
-                                onEstado("Mensaje rechazado: clave incorrecta, alterado o repetido")
+                                onAviso("Mensaje rechazado: alterado, repetido o de otra sesión")
                             }
                             continue
                         }
-                        if (comando == "HELLO") {
-                            espera = ESPERA_MIN_MS // conexión sana: reinicia el backoff
-                            withContext(Dispatchers.Main) {
-                                onEstado("ESP32 conectado ($ip) · canal cifrado AES-256-GCM")
-                            }
-                        } else {
-                            withContext(Dispatchers.Main) { onMensaje(comando) }
-                        }
+                        withContext(Dispatchers.Main) { onMensaje(comando) }
                     }
-                } catch (_: Exception) {
-                    // Se maneja abajo como desconexión
+                    motivo = "El ESP32 cerró la conexión"
+                } catch (_: SocketTimeoutException) {
+                    motivo = "El ESP32 no respondió a tiempo"
+                } catch (e: Exception) {
+                    motivo = if (e is java.net.ConnectException || e is java.net.NoRouteToHostException) {
+                        "ESP32 apagado o fuera de la red"
+                    } else {
+                        "Conexión perdida"
+                    }
                 } finally {
                     cerrarSocket()
                 }
-                if (isActive) {
-                    // Reconexión automática con espera creciente (2 s, 4 s, 8 s... hasta 30 s)
-                    // para no gastar batería ni Wi-Fi si el ESP32 está apagado.
-                    val segundos = espera / 1000
+
+                if (!isActive) break
+                // Espera creciente con cuenta regresiva visible; "Reintentar ahora" la interrumpe
+                val proximoIntento = intento + 1
+                var restantes = (espera / 1000).toInt()
+                while (restantes > 0 && isActive) {
                     withContext(Dispatchers.Main) {
-                        onEstado("ESP32 desconectado, reintentando en $segundos s...")
+                        onEstado(EstadoConexion.Reintentando(proximoIntento, restantes, motivo))
                     }
-                    delay(espera)
-                    espera = (espera * 2).coerceAtMost(ESPERA_MAX_MS)
+                    val interrumpido = withTimeoutOrNull(1000) { senalReintento.receive() } != null
+                    if (interrumpido) break
+                    restantes--
                 }
+                espera = (espera * 2).coerceAtMost(ESPERA_MAX_MS)
             }
         }
+    }
+
+    /** Salta la cuenta regresiva y reintenta de inmediato. */
+    fun reintentarAhora() {
+        senalReintento.trySend(Unit)
     }
 
     /** Descifra, verifica sesión y secuencia. Devuelve el comando o null si se debe descartar. */
@@ -144,11 +197,6 @@ class Esp32Client {
         }
     }
 
-    companion object {
-        private const val ESPERA_MIN_MS = 2_000L
-        private const val ESPERA_MAX_MS = 30_000L
-    }
-
     fun desconectar() {
         trabajo?.cancel()
         trabajo = null
@@ -162,5 +210,33 @@ class Esp32Client {
             writer = null
             idSesion = null
         }
+    }
+
+    companion object {
+        private const val ESPERA_MIN_MS = 2_000L
+        private const val ESPERA_MAX_MS = 30_000L
+
+        /**
+         * Prueba una clave contra el ESP32 antes de guardarla (rotación segura de la clave):
+         * se conecta, espera el HELLO cifrado y desconecta. No altera la conexión activa.
+         */
+        suspend fun probarClave(ip: String, clave: String, puerto: Int = 8888): ResultadoPruebaClave =
+            withContext(Dispatchers.IO) {
+                try {
+                    Socket().use { s ->
+                        s.connect(InetSocketAddress(ip.trim(), puerto), 3000)
+                        s.soTimeout = 5000
+                        val linea = BufferedReader(InputStreamReader(s.getInputStream())).readLine()
+                            ?: return@withContext ResultadoPruebaClave.SIN_CONEXION
+                        val texto = SecureChannel(clave).descifrar(linea)
+                            ?: return@withContext ResultadoPruebaClave.CLAVE_INCORRECTA
+                        val partes = texto.split("|", limit = 3)
+                        if (partes.size == 3 && partes[2] == "HELLO") ResultadoPruebaClave.OK
+                        else ResultadoPruebaClave.CLAVE_INCORRECTA
+                    }
+                } catch (_: Exception) {
+                    ResultadoPruebaClave.SIN_CONEXION
+                }
+            }
     }
 }

@@ -66,6 +66,7 @@ fun NavigatorHostController() {
         composable("admin_dashboard") {
             RequiereSesion(usuarioSesion, rolSesion, rolRequerido = Roles.ADMIN, navController) {
                 AdminScreen(
+                    usuarioActual = usuarioSesion ?: "",
                     onNavigateToIncendios = { navController.navigate("incendios_prevenidos") },
                     onNavigateToEstadisticas = { navController.navigate("estadisticas") },
                     onNavigateToUsuarios = { navController.navigate("gestion_usuarios") },
